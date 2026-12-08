@@ -164,6 +164,7 @@ private
  FProjectPath: string;
  FDefaultTheme: string;
  FChipSetTarget: string;
+ FChipSetIndex: integer; // chipset item of the project when the page was read
 
  FAllPermissionsState: TCheckBoxState;
  FAllPermissionsHot: boolean;
@@ -854,10 +855,12 @@ begin
 
    for i := 0 to strList.Count - 1 do
    begin
-     if pos('versionCode', strList.Strings[i]) > 1 then
+     // only the "versionCode <n>"/"versionName <s>" statements, not comments
+     // or other lines that mention them
+     if pos('versionCode ', TrimLeft(strList.Strings[i])) = 1 then
       strList.Strings[i] := '            versionCode ' + intToStr(FVersionCode);
 
-     if pos('versionName', strList.Strings[i]) > 1 then
+     if pos('versionName ', TrimLeft(strList.Strings[i])) = 1 then
      begin
       strList.Strings[i] := '            versionName "'+FVersionName+'"';
       break;
@@ -1360,7 +1363,8 @@ var
 begin
   if cbChipset.Text <> '' then
   begin
-    if cbChipset.Text <> FChipSetTarget then
+    // compare items, not texts: some items have trailing spaces
+    if cbChipset.ItemIndex <> FChipSetIndex then
     begin
        index:= cbChipset.ItemIndex;
        cfname:=LazarusIDE.ActiveProject.LazCompilerOptions.TargetFilename.Split(PathDelim);
@@ -1812,9 +1816,10 @@ begin
 
   cbIndex:= -1;
   FChipSetTarget:= GetChipSetTarget(cbIndex);
+  FChipSetIndex:= cbIndex;
 
-  if cbIndex >= 0 then
-    cbChipset.ItemIndex := cbIndex;
+  // unknown target: no item selected, so nothing is applied unless chosen
+  cbChipset.ItemIndex := cbIndex;
 
   CheckBoxSupport.Checked:=(LazarusIDE.ActiveProject.CustomData['Support']='TRUE');
 
