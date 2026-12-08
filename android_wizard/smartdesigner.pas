@@ -1580,7 +1580,7 @@ var
    AProcess: TProcess;
    AStringList: TStringList;
    gradle, ext, version, aux: string;
-   i, p, len, posFinal, count: integer;
+   i, p, len: integer;
 begin
   ext:='';
   {$IFDEF windows}
@@ -1620,10 +1620,12 @@ begin
        end;
        i:= i +1;
     end;
-    posFinal:= LastDelimiter('.', version) + 1; //posFinal
+    // "Gradle 8.13" or "Gradle 8.11.1!": the word after "Gradle"
+    // (the old last-dot arithmetic cut "8.13" to "8.1")
     len:= Length('Gradle');
-    count:= posFinal - len;
-    aux:= Copy(version, p+len, count);
+    aux:= Trim(Copy(version, p+len, MaxInt));
+    if Pos(' ', aux) > 0 then
+      aux:= Copy(aux, 1, Pos(' ', aux) - 1);
 
     Result:= Trim(StringReplace(aux,'!', '', [rfReplaceAll])); //mess ??
 
