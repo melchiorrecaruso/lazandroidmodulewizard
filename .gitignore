@@ -5,3 +5,9 @@
 *.a
 *.ppu
 *.compiled
+
+# Lazarus package output (UnitOutputDirectory lib/$(TargetCPU)-$(TargetOS))
+/android_bridges/lib/
+/android_wizard/lib/
+/fcl_bridges/lib/
+/ide_tools/lib/
