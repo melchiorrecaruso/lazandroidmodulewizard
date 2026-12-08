@@ -54,6 +54,8 @@ type
     devs, avds, emul_wnds: TStringList;
     StartPushed: Integer;
     function GetAvdState(Index: Integer): TAvdState;
+    function EmulatorExe: string;
+    function RunOutput(const cmd, params: string; Aout: TStrings): Integer;
   public
     { public declarations }
     constructor Create(ASDKPath: string; run: TRunAndGetOutputProc); reintroduce;
@@ -169,14 +171,53 @@ begin
 end;
 
 procedure TfrmStartEmulator.bbAvdManagerClick(Sender: TObject);
+var
+  tool: string;
 begin
+  tool := FSDKPath + 'tools' + PathDelim + 'android' {$ifdef windows} + '.bat'{$endif};
+  if not FileExists(tool) then
+  begin
+    // the SDK no longer has a GUI AVD manager
+    ShowMessage('Create AVDs with the Android Studio Device Manager'
+      + sLineBreak + 'or with cmdline-tools "avdmanager create avd".');
+    Exit;
+  end;
   with TProcessUTF8.Create(nil) do
   try
-    Executable := LamwGlobalSettings.PathToAndroidSDK + 'tools'
-      + PathDelim + 'android' {$ifdef windows} + '.bat'{$endif};
+    Executable := tool;
     Parameters.Add('avd');
     ShowWindow := swoHIDE;
     Execute;
+  finally
+    Free;
+  end;
+end;
+
+// <sdk>/emulator/emulator of current SDKs, else the old <sdk>/tools/emulator
+function TfrmStartEmulator.EmulatorExe: string;
+begin
+  Result := FSDKPath + 'emulator' + PathDelim + 'emulator' {$ifdef windows} + '.exe'{$endif};
+  if not FileExists(Result) then
+    Result := FSDKPath + 'tools' + PathDelim + 'emulator' {$ifdef windows} + '.exe'{$endif};
+end;
+
+function TfrmStartEmulator.RunOutput(const cmd, params: string; Aout: TStrings): Integer;
+begin
+  Result := -1;
+  Aout.Clear;
+  with TProcessUTF8.Create(nil) do
+  try
+    Options := [poUsePipes, poStderrToOutPut, poWaitOnExit];
+    Executable := cmd;
+    Parameters.Text := params;
+    ShowWindow := swoHIDE;
+    try
+      Execute;
+      Aout.LoadFromStream(Output);
+      Result := ExitStatus;
+    except
+      on EProcess do ; // tool not found: empty output
+    end;
   finally
     Free;
   end;
@@ -189,7 +230,7 @@ begin
   with TProcessUTF8.Create(nil) do
   try
     ShowWindow := swoHIDE;
-    Executable := FSDKPath + 'tools' + PathDelim + 'emulator';
+    Executable := EmulatorExe;
     Parameters.Add('@' + avds[DrawGrid1.Row - 1]);
     Execute;
   finally
@@ -236,23 +277,36 @@ begin
   emul_wnds.Clear;
 
   avds.Sorted := False;
-  tools_path := FSDKPath + 'tools' + PathDelim;
-  tool := tools_path + 'bin' + PathDelim + 'avdmanager' {$ifdef Windows} + '.bat'{$endif};
-  params := 'list' + sLineBreak + 'avd';
-  if not FileExists(tool) then
+  if FileExists(FSDKPath + 'emulator' + PathDelim + 'emulator' {$ifdef Windows} + '.exe'{$endif}) then
   begin
-    tool := tools_path + 'android' {$ifdef Windows} + '.bat'{$endif};
-    params := 'list' + sLineBreak + 'avds';
-  end;
-  FRun(tool, params, avds);
-  for i := avds.Count - 1 downto 0 do
+    // current SDKs: one AVD name per line ("INFO | ..." lines are messages)
+    RunOutput(EmulatorExe, '-list-avds', avds);
+    for i := avds.Count - 1 downto 0 do
+      if (Pos('|', avds[i]) > 0) or (Pos(' ', Trim(avds[i])) > 0) then
+        avds.Delete(i);
+  end
+  else
   begin
-    j := Pos(' Name: ', avds[i]);
-    if j > 0 then
-      avds[i] := Trim(Copy(avds[i], j + 7, MaxInt))
-    else
-      avds.Delete(i);
+    tools_path := FSDKPath + 'tools' + PathDelim;
+    tool := tools_path + 'bin' + PathDelim + 'avdmanager' {$ifdef Windows} + '.bat'{$endif};
+    params := 'list' + sLineBreak + 'avd';
+    if not FileExists(tool) then
+    begin
+      tool := tools_path + 'android' {$ifdef Windows} + '.bat'{$endif};
+      params := 'list' + sLineBreak + 'avds';
+    end;
+    FRun(tool, params, avds);
+    for i := avds.Count - 1 downto 0 do
+    begin
+      j := Pos(' Name: ', avds[i]);
+      if j > 0 then
+        avds[i] := Trim(Copy(avds[i], j + 7, MaxInt))
+      else
+        avds.Delete(i);
+    end;
   end;
+  for i := 0 to avds.Count - 1 do
+    avds[i] := Trim(avds[i]);
   avds.Sorted := True;
 
   for i := avds.Count - 1 downto 0 do
