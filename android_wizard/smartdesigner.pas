@@ -1800,8 +1800,11 @@ begin
 
       TryUpdateMipmap();
 
-      AProject.CustomData.Values['NdkPath']:= FPathToAndroidNDK;
-      AProject.CustomData.Values['SdkPath']:= FPathToAndroidSDK;
+      // keep project paths that already name the same folders (e.g. $Env(...))
+      if not LamwSameDir(AProject.CustomData.Values['NdkPath'], FPathToAndroidNDK) then
+        AProject.CustomData.Values['NdkPath']:= FPathToAndroidNDK;
+      if not LamwSameDir(AProject.CustomData.Values['SdkPath'], FPathToAndroidSDK) then
+        AProject.CustomData.Values['SdkPath']:= FPathToAndroidSDK;
       AProject.Modified:= True;
 
       if AProject.CustomData['BuildSystem'] = '' then
@@ -4218,7 +4221,8 @@ begin
 
   if (pathToDemoNDK = '') and (pathToDemoSDK = '') then Exit;
 
-  if (pathToDemoNDK = FPathToAndroidNDK) and (pathToDemoSDK = FPathToAndroidSDK) then Exit;
+  if ((pathToDemoNDK = FPathToAndroidNDK) or LamwSameDir(pathToDemoNDK, FPathToAndroidNDK)) and
+     ((pathToDemoSDK = FPathToAndroidSDK) or LamwSameDir(pathToDemoSDK, FPathToAndroidSDK)) then Exit;
 
   if Pos(':', pathToDemoNDK) > 0 then //project imported from windows ...
     TryRunProcessChmod(FPathToAndroidProject); //need to convert win to Linux ...

@@ -33,7 +33,8 @@ uses
   baseunix,
   {$endif}
   LazIDEIntf, LazFileUtils, CompOptsIntf, IDEMsgIntf, IDEExternToolIntf,
-  ProjectIntf, MacroIntf, Controls, ApkBuild, IniFiles, LCLType, LCLVersion, PackageIntf{, IDEImagesIntf};
+  ProjectIntf, MacroIntf, Controls, ApkBuild, IniFiles, LCLType, LCLVersion, PackageIntf{, IDEImagesIntf},
+  LamwSettings;
 
 procedure SaveShellScript(script: TStringList; const AFileName: string);
 begin
@@ -472,7 +473,7 @@ begin
   Project:= LazarusIDE.ActiveProject;
   if Assigned(Project) and (Project.CustomData.Values['LAMW'] <> '' ) then
   begin
-    pathToSdk:= Project.CustomData.Values['SdkPath'];
+    pathToSdk:= IncludeTrailingPathDelimiter(LamwGlobalSettings.PathToAndroidSDK);
     pathToADB:= pathToSdk+'platform-tools';
 
     strExt:= '';
@@ -803,7 +804,7 @@ begin
 		libChip:= 'arm'; //dummy
        end;
 
-       pathToNdk:= Project.CustomData.Values['NdkPath'];  //<Item2 Name="NdkPath" Value="C:\adt32\ndk10e\"/>
+       pathToNdk:= IncludeTrailingPathDelimiter(LamwGlobalSettings.PathToAndroidNDK);
        ndkPlatform:= Project.CustomData.Values['NdkApi'];  //<Item3 Name="NdkApi" Value="android-22"/>
 
        p:= Pos(DirectorySeparator+'jni', Project.ProjectInfoFile);

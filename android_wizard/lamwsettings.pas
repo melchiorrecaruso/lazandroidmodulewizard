@@ -119,9 +119,26 @@ const
 var
   LamwGlobalSettings: TLamwGlobalSettings;
 
+// True when ProjectPath (IDE macros allowed, e.g. $Env(LOCALAPPDATA)) names
+// the folder APath: the project "SdkPath"/"NdkPath" need not be rewritten
+function LamwSameDir(const ProjectPath, APath: string): Boolean;
+
 implementation
 
-uses PackageIntf, LazIDEIntf, StdCtrls, EditBtn, Controls, ButtonPanel;
+uses PackageIntf, LazIDEIntf, StdCtrls, EditBtn, Controls, ButtonPanel,
+  LazFileUtils, MacroIntf;
+
+function LamwSameDir(const ProjectPath, APath: string): Boolean;
+var
+  s: string;
+begin
+  s := ProjectPath;
+  if (s <> '') and Assigned(IDEMacros) then
+    IDEMacros.SubstituteMacros(s);
+  Result := (s <> '') and (APath <> '') and
+    (CompareFilenames(AppendPathDelim(ExpandFileName(s)),
+                      AppendPathDelim(ExpandFileName(APath))) = 0);
+end;
 
 function QueryPath(APrompt: string; out Path: string;
   ACaption: string = 'Android Wizard [LamwSettings]: Path Missing!'): Boolean;
