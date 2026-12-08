@@ -87,7 +87,7 @@ object ToolKit: TToolKit
       Columns = 2
       Items.Strings = (
         'Debug'
-        'Release-unsigned'
+        'Release'
       )
       TabOrder = 1
     end

@@ -20,7 +20,6 @@ type
 
   TApkBuilder = class
   private
-    FSaveDevice: TStringList;
     FProj: TLazProject;
     FSdkPath, FJdkPath, FNdkPath: string;
     FAntPath, FGradlePath: string;
@@ -38,15 +37,14 @@ type
     {$endif}
     procedure CleanUp;
     procedure LoadPaths;
-    procedure RunByAdb;
-    procedure RunByGradle;
+    procedure InstallOnDevices;
     procedure DoBeforeBuildApk;
     procedure DoAfterRunApk;
     procedure StartNewGdbServer(Proj, Port : String; Sdk : Integer);
 
     function GetAdbPath: String;
-    function CheckAvailableDevices: Boolean;
     function RunCommandAdb(deviceNumber: String): Boolean;
+    function ConfirmUninstall(const Question: string): Boolean;
     function GetManifestSdkTarget(out SdkTarget: string): Boolean;
     function RunAndGetOutput(const cmd, params: string; Aout: TStrings): Integer;
     function GetModel(numberDevice: String): String;
@@ -56,7 +54,6 @@ type
     function FixBuildSystemConfig(ForceFixPaths: Boolean): TModalResult;
     function FixAntConfig(ForceFixPaths: Boolean): TModalResult;
     function BuildByAnt: Boolean;
-    function InstallByAnt: Boolean;
     function BuildByGradle: Boolean;
 
     function  GetTargetCpuAbiList: Boolean;
@@ -87,17 +84,170 @@ type
 
 procedure RegisterExtToolParser;
 
+type
+  // asks the user a yes/no question; True = yes
+  TLamwConfirmEvent = function(const Question: string): Boolean of object;
+
+// Installs ApkPath on device DeviceId with "adb install -r": an update that
+// keeps the app data on the device. Only when the device refuses the update
+// (Apk signed with another key, or older versionCode) the app is uninstalled,
+// losing its data, and installed again, if Confirm agrees. Log gets the adb
+// output. True when the Apk is installed.
+function LamwAdbInstall(const AdbPath, DeviceId, ApkPath, PackageName: string;
+  Confirm: TLamwConfirmEvent; out Log: string): Boolean;
+
+// Serials of the devices "adb devices" lists as ready ("device" state);
+// offline or unauthorized ones are left out.
+procedure LamwAdbDevices(const AdbPath: string; Devices: TStrings);
+
+// "adb -s DeviceId shell getprop Prop"; '?' when it cannot be read
+function LamwAdbGetProp(const AdbPath, DeviceId, Prop: string): string;
+
+// Gradle Apk in build/outputs/apk/<BuildType>/: universal first, then Abi;
+// a signed Apk before an unsigned one. '' when none exists.
+function LamwFindGradleApk(const ProjPath, SmallProjName, Abi, BuildType: string): string;
+
+// applicationId from the output-metadata.json Gradle writes next to the Apk
+// (build.gradle may change it from the manifest package); else Fallback.
+function LamwApkPackageName(const ApkPath, Fallback: string): string;
+
 implementation
 
 uses
-  IDEExternToolIntf, UTF8Process, Controls, StdCtrls,
+  IDEExternToolIntf, IDEMsgIntf, UTF8Process, Controls, StdCtrls,
   ButtonPanel, Dialogs, uFormStartEmulator, process, strutils,
   laz2_XMLRead, Laz2_DOM, laz2_XMLWrite, LazFileUtils, FileUtil,
-  LazIDEIntf, GDBMIServerDebuggerLAMW;
+  LazIDEIntf, GDBMIServerDebuggerLAMW, fpjson, jsonparser;
 
 const
   SubToolAnt = 'ant';
   SubToolGradle = 'gradle';
+
+function LamwAdbInstall(const AdbPath, DeviceId, ApkPath, PackageName: string;
+  Confirm: TLamwConfirmEvent; out Log: string): Boolean;
+
+  function Install: Boolean;
+  var
+    s: string;
+  begin
+    s := '';
+    // adb writes "Failure [...]" to stderr
+    RunCommand(AdbPath, ['-s', DeviceId, 'install', '-r', ApkPath], s,
+      [poUsePipes, poStderrToOutPut, poNoConsole]);
+    Log := Log + s;
+    Result := Pos('Success', s) > 0;
+  end;
+
+var
+  s: string;
+begin
+  Log := '';
+  if (ApkPath = '') or not FileExists(ApkPath) then
+  begin
+    Log := 'Apk not found: ' + ApkPath;
+    Exit(False);
+  end;
+  Result := Install;
+  if not Result and
+     ((Pos('INSTALL_FAILED_UPDATE_INCOMPATIBLE', Log) > 0) or
+      (Pos('INSTALL_FAILED_VERSION_DOWNGRADE', Log) > 0)) and
+     Assigned(Confirm) and
+     Confirm('The device cannot update "' + PackageName + '": the installed app'
+       + ' is signed with another key or has a newer versionCode.' + sLineBreak
+       + sLineBreak + 'Uninstall it (its data on the device will be lost) and install again?') then
+  begin
+    s := '';
+    RunCommand(AdbPath, ['-s', DeviceId, 'uninstall', PackageName], s,
+      [poUsePipes, poStderrToOutPut, poNoConsole]);
+    Log := Log + s;
+    Result := Install;
+  end;
+end;
+
+procedure LamwAdbDevices(const AdbPath: string; Devices: TStrings);
+var
+  s, line: string;
+  lines: TStringList;
+  i, p: Integer;
+begin
+  Devices.Clear;
+  s := '';
+  try
+    RunCommand(AdbPath, ['devices'], s, [poUsePipes, poNoConsole]);
+  except
+    s := ''; // adb not found
+  end;
+  lines := TStringList.Create;
+  try
+    lines.Text := s;
+    for i := 0 to lines.Count - 1 do
+    begin
+      // "<serial><TAB><state>"; the header and "* daemon ..." lines have no TAB
+      line := Trim(lines[i]);
+      p := Pos(#9, line);
+      if (p > 1) and (Trim(Copy(line, p + 1, MaxInt)) = 'device') then
+        Devices.Add(Copy(line, 1, p - 1));
+    end;
+  finally
+    lines.Free;
+  end;
+end;
+
+function LamwAdbGetProp(const AdbPath, DeviceId, Prop: string): string;
+var
+  s: string;
+begin
+  s := '';
+  try
+    RunCommand(AdbPath, ['-s', DeviceId, 'shell', 'getprop', Prop], s,
+      [poUsePipes, poNoConsole]);
+  except
+    s := '';
+  end;
+  s := Trim(s);
+  if Pos(#10, s) > 0 then
+    s := Trim(Copy(s, 1, Pos(#10, s) - 1));
+  if s = '' then
+    s := '?';
+  Result := s;
+end;
+
+function LamwFindGradleApk(const ProjPath, SmallProjName, Abi, BuildType: string): string;
+var
+  Base: string;
+begin
+  Base := IncludeTrailingPathDelimiter(ProjPath) + 'build' + PathDelim + 'outputs'
+    + PathDelim + 'apk' + PathDelim + BuildType + PathDelim + SmallProjName;
+  Result := Base + '-universal-' + BuildType + '.apk';
+  if FileExists(Result) then Exit;
+  Result := Base + '-' + Abi + '-' + BuildType + '.apk';
+  if FileExists(Result) then Exit;
+  Result := Base + '-universal-' + BuildType + '-unsigned.apk';
+  if FileExists(Result) then Exit;
+  Result := Base + '-' + Abi + '-' + BuildType + '-unsigned.apk';
+  if not FileExists(Result) then Result := '';
+end;
+
+function LamwApkPackageName(const ApkPath, Fallback: string): string;
+var
+  Meta: string;
+  Json: TJSONData;
+begin
+  Result := Fallback;
+  Meta := ExtractFilePath(ApkPath) + 'output-metadata.json';
+  if not FileExists(Meta) then Exit;
+  try
+    Json := GetJSON(ReadFileToString(Meta));
+    try
+      if Json is TJSONObject then
+        Result := TJSONObject(Json).Get('applicationId', Fallback);
+    finally
+      Json.Free;
+    end;
+  except
+    Result := Fallback; // unreadable metadata
+  end;
+end;
 
 type
 
@@ -715,99 +865,50 @@ end;
 
 function TApkBuilder.RunAndGetOutput(const cmd, params: string;
   Aout: TStrings): Integer;
+// plain output of a tool (used by the emulator form); the exit code, -1 when
+// the tool cannot be run
 var
+  s: string;
+  args: TStringList;
+  argv: array of string;
   i: Integer;
-  adb: TProcessUTF8;
-  devicesString: TStringList;
 begin
-  adb := TProcessUTF8.Create(nil);
+  Result := -1;
+  Aout.Clear;
+  args := TStringList.Create;
   try
-    adb.Options := [poUsePipes, poStderrToOutPut, poWaitOnExit];
-    adb.Executable := cmd;
-    adb.Parameters.Text := params;
-    adb.ShowWindow := swoHIDE;
-    adb.Execute;
-
-    Aout.LoadFromStream(adb.Output);
-    Aout.Delete(Aout.Count-1);
-
-    i := 0;
-    while (i < Aout.Count) do
-    begin
-      if Aout[i].Contains('*') or Aout[i].Contains('List') then
-      begin
-        Aout.Delete(i);
-        Continue;
-      end;
-      i := i + 1;
+    args.Text := params;
+    SetLength(argv, args.Count);
+    for i := 0 to args.Count - 1 do
+      argv[i] := args[i];
+    s := '';
+    try
+      if RunCommand(cmd, argv, s, [poUsePipes, poStderrToOutPut, poNoConsole]) then
+        Result := 0
+      else
+        Result := 1;
+    except
+      s := '';
     end;
-
-    for i:=0 to Aout.Count-1 do
-    begin
-      Aout[i] := StringReplace(Aout[i], 'device', '', [rfReplaceAll]);
-      Aout[i] := Trim(Aout[i]);
-    end;
-
+    Aout.Text := s;
   finally
-    adb.Free;
+    args.Free;
   end;
 end;
 
 function TApkBuilder.GetManufacturer(manufacturerDevice: String): String;
-var
-  adb: TProcessUTF8;
-  manufacturer: TStringList;
 begin
-  adb := TProcessUTF8.Create(nil);
-  try
-    adb.Options := [poUsePipes, poStderrToOutPut, poWaitOnExit];
-    adb.Executable := GetAdbPath;
-    adb.Parameters.Add('-s');
-    adb.Parameters.Add(manufacturerDevice);
-    adb.Parameters.Add('shell');
-    adb.Parameters.Add('getprop');
-    adb.Parameters.Add('ro.product.manufacturer');
-    adb.ShowWindow := swoHIDE;
-    adb.Execute;
-
-    manufacturer := TStringList.Create;
-    manufacturer.LoadFromStream(adb.Output);
-    Result := manufacturer[0];
-  finally
-    adb.Free;
-    manufacturer.Free;
-  end;
+  Result := LamwAdbGetProp(GetAdbPath, manufacturerDevice, 'ro.product.manufacturer');
 end;
 
 function TApkBuilder.GetModel(numberDevice: String): String;
-var
-  adb: TProcessUTF8;
-  model: TStringList;
 begin
-  adb := TProcessUTF8.Create(nil);
-  try
-    adb.Options := [poUsePipes, poStderrToOutPut, poWaitOnExit];
-    adb.Executable := GetAdbPath;
-    adb.Parameters.Add('-s');
-    adb.Parameters.Add(numberDevice);
-    adb.Parameters.Add('shell');
-    adb.Parameters.Add('getprop');
-    adb.Parameters.Add('ro.product.model');
-    adb.ShowWindow := swoHIDE;
-    adb.Execute;
-
-    model := TStringList.Create;
-    model.LoadFromStream(adb.Output);
-    Result := model[0];
-  finally
-    adb.Free;
-    model.Free;
-  end;
+  Result := LamwAdbGetProp(GetAdbPath, numberDevice, 'ro.product.model');
 end;
 
 function TApkBuilder.RunCommandAdb(deviceNumber: String): Boolean;
 var
-  s, smallProjectName, auxPath, apkPath: String;
+  s, smallProjectName, auxPath, apkPath, apkPackage: String;
   p: integer;
   instructionChip: String;
 begin
@@ -818,151 +919,102 @@ begin
   instructionChip:= ExtractFileDir(LazarusIDE.ActiveProject.LazCompilerOptions.TargetFilename);
   instructionChip:= ExtractFileName(instructionChip);  //armeabi-v7a
 
-  apkPath := FProjPath + 'build'+ PathDelim + 'outputs' + PathDelim + 'apk'
-  + PathDelim + 'debug' + PathDelim + smallProjectName + '-' + instructionChip + '-debug.apk';
+  if FProj.CustomData['BuildSystem'] = 'Gradle' then
+    apkPath := LamwFindGradleApk(FProjPath, smallProjectName, instructionChip, 'debug')
+  else // Ant
+    apkPath := FProjPath + 'bin' + PathDelim + smallProjectName + '-debug.apk';
+  apkPackage := LamwApkPackageName(apkPath, GetPackageName);
+  FDevice := deviceNumber; // for BringToFrontEmulator
 
-  RunCommand(GetAdbPath, ['-s', deviceNumber, 'uninstall', GetPackageName],
-  s, [poUsePipes, poNoConsole]);
-
-  if RunCommand(GetAdbPath, ['-s', deviceNumber, 'install', apkPath],
-  s, [poUsePipes, poNoConsole]) then
+  Result := LamwAdbInstall(GetAdbPath, deviceNumber, apkPath, apkPackage,
+    @ConfirmUninstall, s);
+  if Result then
   begin
+    IDEMessagesWindow.AddCustomMessage(mluImportant,
+      'Apk installed on ' + deviceNumber + ': ' + apkPath);
     RunCommand(GetAdbPath, ['-s', deviceNumber, 'shell', 'monkey', '-p',
-    GetPackageName, '-c', 'android.intent.category.LAUNCHER', '1'], s,
+    apkPackage, '-c', 'android.intent.category.LAUNCHER', '1'], s,
     [poUsePipes, poNoConsole]);
+  end
+  else
+  begin
+    IDEMessagesWindow.AddCustomMessage(mluError,
+      'Apk not installed on ' + deviceNumber + ': ' + Trim(s));
+    MessageDlg('Install failed on ' + deviceNumber, Trim(s), mtError, [mbOK], 0);
   end;
-
 end;
 
-function TApkBuilder.CheckAvailableDevices: Boolean;
+function TApkBuilder.ConfirmUninstall(const Question: string): Boolean;
+begin
+  Result := MessageDlg(Question, mtConfirmation, [mbYes, mbNo], 0) = mrYes;
+end;
+
+// The one way "Build and Run" installs and starts the debug Apk (Gradle or
+// Ant): on the only ready device, or, with more devices, on the ones the user
+// picks, asking again until Cancel (debugging is then disabled).
+procedure TApkBuilder.InstallOnDevices;
 var
   devices: TStringList;
-  deviceNumber: String;
   i, index: Integer;
   choiceDevice: TTaskDialog;
 begin
+  FApkRun := False;
   devices := TStringList.Create;
   try
-    RunAndGetOutput(GetAdbPath, 'devices', devices);
+    LamwAdbDevices(GetAdbPath, devices);
+    if devices.Count = 0 then
+      raise Exception.Create('No device ready: connect one (with USB debugging'
+        + ' authorized) or start an emulator, then run again');
 
-    if devices.Count > 1 then
+    if devices.Count = 1 then
     begin
-      choiceDevice := TTaskDialog.Create(nil);
-      FSaveDevice := TStringList.Create;
-
-      choiceDevice.Caption := 'LAMW';
-      choiceDevice.Title := 'Which smartphone do you want to install on?';
-      try
-        for i:=0 to devices.Count -1 do
-        begin
-          FSaveDevice.AddPair(i.ToString, devices[i]);
-          choiceDevice.RadioButtons.Add.Caption := format('%s - %s', [GetManufacturer(devices[i]) ,GetModel(devices[i])]);
-        end;
-
-        FSaveDevice.AddPair((i+1).ToString, 'emulator');
-        choiceDevice.RadioButtons.Add.Caption := 'Emulator';
-
-        FSaveDevice.AddPair((i+1).ToString, 'all');
-        choiceDevice.RadioButtons.Add.Caption := 'All Devices';
-
-        choiceDevice.ModalResult := mrOk;
-        while choiceDevice.ModalResult <> mrCancel do
-        begin
-          if choiceDevice.Execute then
-          begin
-            if choiceDevice.ModalResult = mrOK then
-            begin
-              index := choiceDevice.RadioButton.Index;
-              deviceNumber := FSaveDevice.ValueFromIndex[index];
-
-              if deviceNumber = 'all' then
-              begin
-                for i:=0 to devices.Count-1 do
-                begin
-                  if FSaveDevice.ValueFromIndex[i] = 'emulator' then
-                  begin
-                    Continue;
-                  end;
-                  RunCommandAdb(FSaveDevice.ValueFromIndex[i]);
-                end;
-              end;
-
-              if deviceNumber = 'emulator' then
-              begin
-                with TfrmStartEmulator.Create(FSdkPath, @RunAndGetOutput) do
-                try
-                  if ShowModal = mrCancel then
-                  begin
-                  end;
-                finally
-                  Free;
-                end
-              end else
-              begin
-                RunCommandAdb(deviceNumber);
-              end;
-            end;
-
-            if choiceDevice.ModalResult = mrCancel then
-            begin
-              Result := True;
-              Exit;
-            end;
-          end;
-        end;
-      finally
-        FSaveDevice.Free;
-        choiceDevice.Free;
-      end;
+      if not RunCommandAdb(devices[0]) then
+        raise Exception.Create('Cannot install APK!');
+      FApkRun := True;
+      Exit;
     end;
-    Result := False;
-  finally
-    devices.Free;
-  end;
-end;
 
-
-procedure TApkBuilder.RunByGradle;
-var
-  Tool: TIDEExternalToolOptions;
-begin
-  if CheckAvailableDevices then
-  begin
     FApkRun := True;
     FGdbCop := False; // disables debugging when more than one device
-    Exit;
-  end;
+    repeat
+      choiceDevice := TTaskDialog.Create(nil);
+      try
+        choiceDevice.Caption := 'LAMW';
+        choiceDevice.Title := 'Which smartphone do you want to install on?';
+        for i := 0 to devices.Count - 1 do
+          choiceDevice.RadioButtons.Add.Caption := Format('%s - %s',
+            [GetManufacturer(devices[i]), GetModel(devices[i])]);
+        choiceDevice.RadioButtons.Add.Caption := 'Emulator';    // index devices.Count
+        choiceDevice.RadioButtons.Add.Caption := 'All Devices'; // index devices.Count + 1
 
-  FApkRun := False;
-  Tool := TIDEExternalToolOptions.Create;
-  try
-    Tool.Title := 'Starting APK (Gradle)... ';
-    Tool.EnvironmentOverrides.Add('GRADLE_HOME=' + FGradlePath);
-    Tool.EnvironmentOverrides.Add('PATH=' + GetEnvironmentVariable('PATH')
-      + PathSep + FSdkPath + 'platform-tools'
-      + PathSep + FGradlePath + 'bin');
-    Tool.WorkingDirectory := FProjPath;
-    Tool.Executable := FGradlePath + 'bin' + PathDelim + 'gradle'{$ifdef windows}+'.bat'{$endif};
-    if not FileExists(Tool.Executable) then
-      raise Exception.CreateFmt('Gradle (%s) not found! Check path settings', [Tool.Executable]);
-    Tool.CmdLineParams := 'run';
-    // tk Required for Lazarus >=1.7 to capture output correctly
-{$if lcl_fullversion >= 1070000}
-    Tool.ShowConsole := True;
-{$endif}
-    // end tk
-    {$IF LCL_FULLVERSION >= 2010000}
-    Tool.Parsers.Add(SubToolGradle);
-    {$ELSE}
-    Tool.Scanners.Add(SubToolGradle);
-    {$ENDIF}
+        if not choiceDevice.Execute or (choiceDevice.ModalResult <> mrOK)
+           or (choiceDevice.RadioButton = nil) then
+          Exit; // Cancel
+        index := choiceDevice.RadioButton.Index;
+      finally
+        choiceDevice.Free;
+      end;
 
-    If Not RunExternalTool(Tool) then raise Exception.Create('Cannot run APK!');
-    FApkRun := True;
+      if index < devices.Count then
+        RunCommandAdb(devices[index])
+      else if index = devices.Count then
+      begin
+        with TfrmStartEmulator.Create(FSdkPath, @RunAndGetOutput) do
+        try
+          ShowModal;
+        finally
+          Free;
+        end;
+      end
+      else
+        for i := 0 to devices.Count - 1 do
+          RunCommandAdb(devices[i]);
+
+      // read the devices again: an emulator just started shows up once booted
+      LamwAdbDevices(GetAdbPath, devices);
+    until devices.Count = 0;
   finally
-    Tool.Free;
-    //total clean up!
-    CleanUp;
+    devices.Free;
   end;
 end;
 
@@ -1002,116 +1054,17 @@ begin
     Result := BuildByAnt;
 end;
 
-function TApkBuilder.InstallByAnt: Boolean;
-var
-  Tool: TIDEExternalToolOptions;
-  smallProjectName, auxPath: string;
-  p: integer;
-begin
-  Result := False;
-  if CheckAvailableDevices then
-  begin
-    FApkRun := True;
-    FGdbCop := False; // disables debugging when more than one device
-    Exit;
-  end;
-//  if not CheckAvailableDevices then Exit;
-  Tool := TIDEExternalToolOptions.Create;
-  try
-    Tool.Title := 'Installing APK (Ant)... ';
-
-    {$ifdef windows}
-    Tool.EnvironmentOverrides.Add('JAVA_HOME=' + FJdkPath);
-    {$endif}
-    {$ifdef linux}
-    Tool.EnvironmentOverrides.Add('JAVA_HOME=' + FJdkPath);
-    {$endif}
-    {$ifdef darwin}
-    Tool.EnvironmentOverrides.Add('JAVA_HOME=${/usr/libexec/java_home}');
-    {$endif}
-
-    Tool.WorkingDirectory := FProjPath;
-    auxPath:= Copy(FProjPath, 1, Length(FProjPath)-1);
-    p:= LastDelimiter(PathDelim,auxPath);
-    smallProjectName:= Copy(auxPath, p+1 , MaxInt);
-
-    //Tool.Executable := IncludeTrailingPathDelimiter(FAntPath) + 'ant'{$ifdef windows}+'.bat'{$endif};
-    //Tool.CmdLineParams := 'installd';
-
-    Tool.Executable := IncludeTrailingPathDelimiter(FSdkPath) +'platform-tools'+PathDelim+'adb'{$ifdef windows}+'.exe'{$endif};
-    Tool.CmdLineParams := 'install -r '+ FProjPath + 'bin'+ PathDelim + smallProjectName+'-debug.apk';
-
-    // tk Required for Lazarus >=1.7 to capture output correctly
-{$if lcl_fullversion >= 1070000}
-    Tool.ShowConsole := True;
-{$endif}
-    // end tk
-    {$IF LCL_FULLVERSION >= 2010000}
-    Tool.Parsers.Add(SubToolAnt);
-    {$ELSE}
-    Tool.Scanners.Add(SubToolAnt);
-    {$ENDIF}
-
-    if not RunExternalTool(Tool) then
-      raise Exception.Create('Cannot install APK!');
-    Result := True;
-  finally
-    Tool.Free;
-  end;
-end;
-
 procedure TApkBuilder.RunAPK;
 begin
-  if FProj.CustomData['BuildSystem'] = 'Gradle' then
-  begin
-    RunByGradle
-  end else
-  begin
-    if not InstallByAnt then
-      raise Exception.Create('Cannot install APK');
-    RunByAdb;
+  try
+    InstallOnDevices; // same for Gradle and Ant
+  finally
+    CleanUp; //total clean up!
   end;
   {$ifdef Emulator}
   BringToFrontEmulator;
   {$endif}
   DoAfterRunApk;
-end;
-
-procedure TApkBuilder.RunByAdb;
-var
-  xml: TXMLDocument;
-  f, proj: string;
-  Tool: TIDEExternalToolOptions;
-begin
-  FApkRun := False;
-  f := FProjPath + PathDelim + 'AndroidManifest.xml';
-  ReadXMLFile(xml, f);
-  try
-    proj := xml.DocumentElement.AttribStrings['package'];
-    if proj = '' then
-      raise Exception.Create('Cannot determine package name!');
-  finally
-    xml.Free;
-  end;
-  Tool := TIDEExternalToolOptions.Create;
-  try
-    Tool.Title := 'Starting APK... ';
-    Tool.ResolveMacros := True;
-    Tool.Executable := IncludeTrailingPathDelimiter(FSdkPath) + 'platform-tools' + PathDelim + 'adb$(ExeExt)';
-    Tool.CmdLineParams := 'shell am start -n ' + proj + '/.App';
-    {$IF LCL_FULLVERSION >= 2010000}
-    Tool.Parsers.Add(SubToolDefault);
-    {$ELSE}
-    Tool.Scanners.Add(SubToolDefault);
-    {$ENDIF}
-
-    If Not RunExternalTool(Tool) then raise Exception.Create('Cannot run APK!');
-    FApkRun := True;
-  finally
-    Tool.Free;
-    //total clean up!
-    CleanUp;
-  end;
 end;
 
 function TApkBuilder.BuildByGradle: Boolean;
@@ -1363,6 +1316,7 @@ var                    xml:TXMLDocument;
 begin
   If FPackageName <> '' then begin Result := FPackageName; Exit; end
                         else       Result := '';
+  xml := nil; // freed in finally also when the manifest cannot be read
   try
        ReadXMLFile    (xml, FProjPath + PathDelim + 'AndroidManifest.xml');
 

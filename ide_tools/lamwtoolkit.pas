@@ -28,7 +28,8 @@ uses
   ProjectIntf,
   LazFileUtils,
   LazIDEIntf,
-  Types;
+  Types,
+  ApkBuild;
 
 type
 
@@ -43,7 +44,11 @@ type
       fStatusText  : string;
       FOnShowStatus: TShowStatusEvent;
       FOnStopStatus: TStopStatusEvent;
+      FQuestion    : string;
+      FAnswer      : boolean;
       procedure ShowStatus;
+      procedure AskQuestion;
+      function ConfirmUninstall(const Question: string): Boolean;
     protected
       procedure Execute; override;
     public
@@ -130,27 +135,15 @@ begin
    while (not Terminated) and (not done) do
    begin
         //here goes the code of the main thread loop]
-        RunCommand(AdbPath, ['-s', DeviceId, 'uninstall', PackageName], outLog, [poUsePipes, poNoConsole]);
-
-        fStatusText := outLog;
-        Synchronize(@Showstatus);
-
-        if Pos('Success', outLog) > 0 then
-        begin
-           fStatusText := 'Uninstalled! wait...';
-           Synchronize(@Showstatus);
-        end;
-
-        if RunCommand(AdbPath, ['-s', DeviceId, 'install', ApkPath], outLog, [poUsePipes, poNoConsole]) then
+        // "install -r" keeps the app data; uninstall only if the device refuses the update
+        if LamwAdbInstall(AdbPath, DeviceId, ApkPath, PackageName,
+                          @ConfirmUninstall, outLog) then
         begin
             fStatusText := outLog;
             Synchronize(@Showstatus);
 
-            if Pos('Success', outLog) > 0 then
-            begin
-               fStatusText := 'Installed! wait...';
-               Synchronize(@Showstatus);
-            end;
+            fStatusText := 'Installed! wait...';
+            Synchronize(@Showstatus);
 
             {
             RunCommand(AdbPath, ['-s', DeviceId, 'shell', 'monkey', '-p',
@@ -168,12 +161,33 @@ begin
 
             fStatusText := 'Done!';
             Synchronize(@Showstatus);
+        end
+        else
+        begin
+            fStatusText := outLog;
+            Synchronize(@Showstatus);
+
+            fStatusText := 'Install failed. Done!';
+            Synchronize(@Showstatus);
         end;
 
         done:= True;
    end; //while
 
    If Assigned(FOnStopStatus) then FOnStopStatus;
+end;
+
+procedure TMyThread.AskQuestion;
+begin
+  FAnswer := MessageDlg(FQuestion, mtConfirmation, [mbYes, mbNo], 0) = mrYes;
+end;
+
+// called by LamwAdbInstall in this thread: the dialog runs in the main thread
+function TMyThread.ConfirmUninstall(const Question: string): Boolean;
+begin
+  FQuestion := Question;
+  Synchronize(@AskQuestion);
+  Result := FAnswer;
 end;
 
 procedure TMyThread.ShowStatus;
@@ -250,14 +264,14 @@ begin
       final:= '-release-unsigned.apk';
        //Failure [INSTALL_PARSE_FAILED_NO_CERTIFICATES: Failed to collect certificates
        //from /data/app/vmdl1333619077.tmp/base.apk: Attempt to get length of null array]
+       //Gradle: LamwFindGradleApk takes the signed Apk first
 
        // vou deixar o ComboBoxBits desabilitado por enquanto, qualquer coisa, pode tirar a visibilidade
     end;
   end;
 
   if FBuildSystem = 'Gradle' then
-     apkPath := FProjPath + 'build'+ PathDelim + 'outputs' + PathDelim + 'apk' + PathDelim +
-             DebugOrRelease + PathDelim + smallProjectName + '-' + instructionChip + final
+     apkPath := LamwFindGradleApk(FProjPath, smallProjectName, instructionChip, DebugOrRelease)
   else //Ant
      apkPath:= FProjPath + 'bin'+ PathDelim +
              smallProjectName + final;
@@ -270,46 +284,11 @@ begin
 end;
 
 procedure TToolKit.DiscoverDevices;
-var
-  adb: TProcessUTF8;
-  i: integer;
 begin
-
-  if  FAdbPath <> '' then
-  begin
-
-    adb := TProcessUTF8.Create(nil);
-    try
-      adb.Options := [poUsePipes, poStderrToOutPut, poWaitOnExit];
-      adb.Executable := FAdbPath;
-      adb.Parameters.Text := 'devices';
-      adb.ShowWindow := swoHIDE;
-      adb.Execute;
-
-      FDevices.LoadFromStream(adb.Output);
-      FDevices.Delete(FDevices.Count-1);
-
-      i := 0;
-      while (i < FDevices.Count) do
-      begin
-        if FDevices[i].Contains('*') or FDevices[i].Contains('List') then
-        begin
-          FDevices.Delete(i);
-          Continue;
-        end;
-        i := i + 1;
-      end;
-
-      for i:=0 to FDevices.Count-1 do
-      begin
-        FDevices[i] := StringReplace(FDevices[i], 'device', '', [rfReplaceAll]);
-        FDevices[i] := Trim(FDevices[i]);
-      end;
-
-    finally
-      adb.Free;
-    end;
-  end;
+  if FAdbPath <> '' then
+    LamwAdbDevices(FAdbPath, FDevices)
+  else
+    FDevices.Clear;
 end;
 
 procedure TToolKit.FillComboDevices;
@@ -323,59 +302,18 @@ begin
     model := Format('%s - %s', [GetManufacturer(FDevices[i]), GetModel(FDevices[i])]);
     ComboDevices.Items.AddPair(model, FDevices[i]);
   end;
-  ComboDevices.ItemIndex := 0;
+  if ComboDevices.Items.Count > 0 then
+    ComboDevices.ItemIndex := 0;
 end;
 
 function TToolKit.GetModel(numberDevice: String): String;
-var
-  adb: TProcessUTF8;
-  model: TStringList;
 begin
-  adb := TProcessUTF8.Create(nil);
-  try
-    adb.Options := [poUsePipes, poStderrToOutPut, poWaitOnExit];
-    adb.Executable := FAdbPath;
-    adb.Parameters.Add('-s');
-    adb.Parameters.Add(numberDevice);
-    adb.Parameters.Add('shell');
-    adb.Parameters.Add('getprop');
-    adb.Parameters.Add('ro.product.model');
-    adb.ShowWindow := swoHIDE;
-    adb.Execute;
-
-    model := TStringList.Create;
-    model.LoadFromStream(adb.Output);
-    Result := model[0];
-  finally
-    adb.Free;
-    model.Free;
-  end;
+  Result := LamwAdbGetProp(FAdbPath, numberDevice, 'ro.product.model');
 end;
 
 function TToolKit.GetManufacturer(manufacturerDevice: String): String;
-var
-  adb: TProcessUTF8;
-  manufacturer: TStringList;
 begin
-  adb := TProcessUTF8.Create(nil);
-  try
-    adb.Options := [poUsePipes, poStderrToOutPut, poWaitOnExit];
-    adb.Executable := FAdbPath;
-    adb.Parameters.Add('-s');
-    adb.Parameters.Add(manufacturerDevice);
-    adb.Parameters.Add('shell');
-    adb.Parameters.Add('getprop');
-    adb.Parameters.Add('ro.product.manufacturer');
-    adb.ShowWindow := swoHIDE;
-    adb.Execute;
-
-    manufacturer := TStringList.Create;
-    manufacturer.LoadFromStream(adb.Output);
-    Result := manufacturer[0];
-  finally
-    adb.Free;
-    manufacturer.Free;
-  end;
+  Result := LamwAdbGetProp(FAdbPath, manufacturerDevice, 'ro.product.manufacturer');
 end;
 
 function TToolKit.GetPackageName(): String;
@@ -388,6 +326,7 @@ begin
     Exit;
   end else
     Result := '';
+  xml := nil; // freed in finally also when the manifest cannot be read
   try
     ReadXMLFile(xml, FProjPath + PathDelim + 'AndroidManifest.xml');
     Result := xml.DocumentElement.AttribStrings['package'];
@@ -446,6 +385,12 @@ begin
     Exit;
   end;
 
+  if ComboDevices.ItemIndex < 0 then
+  begin
+    ShowMessage('No device ready: connect one (or start an emulator), then press Update');
+    Exit;
+  end;
+
   FDeviceId:= ComboDevices.Items.ValueFromIndex[ComboDevices.ItemIndex];
   FApkPath:= GetApkPath();
   if FApkPath <> '' then
@@ -453,7 +398,7 @@ begin
      Memo1.Lines.Clear;
      BtnRun.Enabled:= False;
      RunApk(FDeviceId,
-            FPackageName,   //form create
+            LamwApkPackageName(FApkPath, FPackageName),
             FAdbPath,       //form create
             FApkPath);
 
