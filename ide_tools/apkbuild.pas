@@ -103,6 +103,18 @@ procedure LamwAdbDevices(const AdbPath: string; Devices: TStrings);
 // "adb -s DeviceId shell getprop Prop"; '?' when it cannot be read
 function LamwAdbGetProp(const AdbPath, DeviceId, Prop: string): string;
 
+// <sdk>/emulator/emulator of current SDKs, else the old <sdk>/tools/emulator
+function LamwEmulatorExe(const SdkPath: string): string;
+
+// names of the AVDs of the SDK ("emulator -list-avds")
+procedure LamwListAvds(const SdkPath: string; Avds: TStrings);
+
+// AVD that a running emulator (DeviceId "emulator-5554") runs; '' otherwise
+function LamwAdbEmulatorAvd(const AdbPath, DeviceId: string): string;
+
+// starts the emulator of AvdName, without waiting for it
+procedure LamwStartAvd(const SdkPath, AvdName: string);
+
 // Gradle Apk in build/outputs/apk/<BuildType>/: universal first, then Abi;
 // a signed Apk before an unsigned one. '' when none exists.
 function LamwFindGradleApk(const ProjPath, SmallProjName, Abi, BuildType: string): string;
@@ -210,6 +222,76 @@ begin
   if s = '' then
     s := '?';
   Result := s;
+end;
+
+function LamwEmulatorExe(const SdkPath: string): string;
+begin
+  Result := AppendPathDelim(SdkPath) + 'emulator' + PathDelim + 'emulator' {$ifdef windows} + '.exe'{$endif};
+  if not FileExists(Result) then
+    Result := AppendPathDelim(SdkPath) + 'tools' + PathDelim + 'emulator' {$ifdef windows} + '.exe'{$endif};
+end;
+
+procedure LamwListAvds(const SdkPath: string; Avds: TStrings);
+var
+  s, line: string;
+  lines: TStringList;
+  i: Integer;
+begin
+  Avds.Clear;
+  if not FileExists(LamwEmulatorExe(SdkPath)) then Exit;
+  s := '';
+  try
+    RunCommand(LamwEmulatorExe(SdkPath), ['-list-avds'], s, [poUsePipes, poNoConsole]);
+  except
+    s := '';
+  end;
+  lines := TStringList.Create;
+  try
+    lines.Text := s;
+    for i := 0 to lines.Count - 1 do
+    begin
+      // one AVD name per line; "INFO | ..." lines are messages
+      line := Trim(lines[i]);
+      if (line <> '') and (Pos('|', line) = 0) and (Pos(' ', line) = 0) then
+        Avds.Add(line);
+    end;
+  finally
+    lines.Free;
+  end;
+end;
+
+function LamwAdbEmulatorAvd(const AdbPath, DeviceId: string): string;
+var
+  s: string;
+begin
+  Result := '';
+  if Pos('emulator-', DeviceId) <> 1 then Exit;
+  s := '';
+  try
+    // prints the AVD name, then "OK"
+    RunCommand(AdbPath, ['-s', DeviceId, 'emu', 'avd', 'name'], s, [poUsePipes, poNoConsole]);
+  except
+    s := '';
+  end;
+  s := Trim(s);
+  if Pos(#10, s) > 0 then
+    s := Trim(Copy(s, 1, Pos(#10, s) - 1));
+  if (s <> 'OK') and (Pos(' ', s) = 0) then
+    Result := s;
+end;
+
+procedure LamwStartAvd(const SdkPath, AvdName: string);
+begin
+  with TProcessUTF8.Create(nil) do
+  try
+    Executable := LamwEmulatorExe(SdkPath);
+    Parameters.Add('-avd');
+    Parameters.Add(AvdName);
+    ShowWindow := swoHIDE; // the console only, as the emulator form does
+    Execute; // the emulator keeps running after Free
+  finally
+    Free;
+  end;
 end;
 
 function LamwFindGradleApk(const ProjPath, SmallProjName, Abi, BuildType: string): string;

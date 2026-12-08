@@ -47,8 +47,10 @@ type
       FQuestion    : string;
       FAnswer      : boolean;
       procedure ShowStatus;
+      procedure Status(const Text: string);
       procedure AskQuestion;
       function ConfirmUninstall(const Question: string): Boolean;
+      function StartEmulator: Boolean;
     protected
       procedure Execute; override;
     public
@@ -56,6 +58,8 @@ type
       PackageName  : string;
       AdbPath      : string;
       ApkPath      : string;
+      SdkPath      : string;
+      AvdName      : string; // <> '': start this AVD, then install on it
       constructor Create(CreateSuspended : Boolean);
       property OnShowStatus: TShowStatusEvent read FOnShowStatus write FOnShowStatus;
       property OnStopStatus: TStopStatusEvent read FOnStopStatus write FOnStopStatus;
@@ -90,8 +94,10 @@ type
     FProjPath: String;
     FPackageName: String;
     FAdbPath: string;
+    FSdkPath: string;
     FDeviceId: string;
     FApkPath: string;
+    FStartedAvd: boolean; // Run started an AVD: refresh the list when done
 
     FBuildSystem: string; //Ant or Gradle
 
@@ -129,6 +135,13 @@ var
   outLog: string;
   done: boolean;
 begin
+   if (AvdName <> '') and not StartEmulator then
+   begin
+      Status('Done!');
+      If Assigned(FOnStopStatus) then FOnStopStatus;
+      Exit;
+   end;
+
    fStatusText := 'Try install "'+PackageName+'" wait...';
    Synchronize(@Showstatus);
    done:= False;
@@ -177,6 +190,63 @@ begin
    If Assigned(FOnStopStatus) then FOnStopStatus;
 end;
 
+procedure TMyThread.Status(const Text: string);
+begin
+  fStatusText := Text;
+  Synchronize(@ShowStatus);
+end;
+
+// starts AvdName and waits until it has booted; its device becomes DeviceId
+function TMyThread.StartEmulator: Boolean;
+const
+  TimeoutSec = 300;
+var
+  before, devices: TStringList;
+  i, waited: Integer;
+begin
+  Result := False;
+  before := TStringList.Create;
+  devices := TStringList.Create;
+  try
+    LamwAdbDevices(AdbPath, before);
+    Status('Starting emulator "' + AvdName + '"...');
+    LamwStartAvd(SdkPath, AvdName);
+
+    DeviceId := '';
+    waited := 0;
+    while not Terminated and (waited < TimeoutSec) do
+    begin
+      Sleep(2000);
+      Inc(waited, 2);
+      if DeviceId = '' then
+      begin
+        // the new emulator shows up once adb can talk to it
+        LamwAdbDevices(AdbPath, devices);
+        for i := 0 to devices.Count - 1 do
+          if (Pos('emulator-', devices[i]) = 1) and (before.IndexOf(devices[i]) < 0) then
+          begin
+            DeviceId := devices[i];
+            Status('Emulator connected as ' + DeviceId + ', booting...');
+            Break;
+          end;
+      end
+      else if LamwAdbGetProp(AdbPath, DeviceId, 'sys.boot_completed') = '1' then
+      begin
+        Status('Emulator ready.');
+        Exit(True);
+      end;
+      if waited mod 30 = 0 then
+        Status('Waiting for the emulator... ' + IntToStr(waited) + ' s');
+    end;
+    if not Terminated then
+      Status('The emulator is not ready after ' + IntToStr(TimeoutSec)
+        + ' s: press Update and Run when it is.');
+  finally
+    devices.Free;
+    before.Free;
+  end;
+end;
+
 procedure TMyThread.AskQuestion;
 begin
   FAnswer := MessageDlg(FQuestion, mtConfirmation, [mbYes, mbNo], 0) = mrYes;
@@ -205,7 +275,16 @@ begin
   Memo1.Lines.Add(Status);
 
   if Pos('Done!', Status) > 0  then
+  begin
      BtnRun.Enabled:= True;
+     if FStartedAvd then
+     begin
+       // the started AVD is now a running device
+       FStartedAvd := False;
+       DiscoverDevices;
+       FillComboDevices;
+     end;
+  end;
 
 end;
 
@@ -228,6 +307,7 @@ begin
   FBuildSystem:= LazarusIDE.ActiveProject.CustomData.Values['BuildSystem'];
 
   sdkpath:= LamwGlobalSettings.PathToAndroidSDK;
+  FSdkPath:= sdkPath;
   FAdbPath:= IncludeTrailingPathDelimiter(sdkPath) + 'platform-tools' + PathDelim + 'adb';
 
   FPackageName:= GetPackageName();
@@ -291,16 +371,38 @@ begin
     FDevices.Clear;
 end;
 
+// ready devices first, then the AVDs not running: "avd:<name>" values, an
+// AVD is started by Run
 procedure TToolKit.FillComboDevices;
 var
   i: integer;
-  model: String;
+  model, avd: String;
+  running, avds: TStringList;
 begin
   ComboDevices.Clear;
-  for i:=0 to FDevices.Count-1 do
-  begin
-    model := Format('%s - %s', [GetManufacturer(FDevices[i]), GetModel(FDevices[i])]);
-    ComboDevices.Items.AddPair(model, FDevices[i]);
+  running := TStringList.Create;
+  avds := TStringList.Create;
+  try
+    for i:=0 to FDevices.Count-1 do
+    begin
+      avd := LamwAdbEmulatorAvd(FAdbPath, FDevices[i]);
+      if avd <> '' then
+      begin
+        running.Add(avd);
+        model := 'Emulator ' + avd + ' (running)';
+      end
+      else
+        model := Format('%s - %s', [GetManufacturer(FDevices[i]), GetModel(FDevices[i])]);
+      ComboDevices.Items.AddPair(model, FDevices[i]);
+    end;
+
+    LamwListAvds(FSdkPath, avds);
+    for i := 0 to avds.Count - 1 do
+      if running.IndexOf(avds[i]) < 0 then
+        ComboDevices.Items.AddPair('Emulator ' + avds[i] + ' (start)', 'avd:' + avds[i]);
+  finally
+    avds.Free;
+    running.Free;
   end;
   if ComboDevices.Items.Count > 0 then
     ComboDevices.ItemIndex := 0;
@@ -374,6 +476,13 @@ begin
               MyThread.PackageName  := PackageName;
               MyThread.AdbPath      := AdbPath;
               MyThread.ApkPath      := ApkPath;
+              MyThread.SdkPath      := FSdkPath;
+              if Pos('avd:', DeviceId) = 1 then
+              begin
+                MyThread.AvdName    := Copy(DeviceId, 5, MaxInt);
+                MyThread.DeviceId   := '';
+                FStartedAvd         := True;
+              end;
               MyThread.Start;
 end;
 
@@ -387,7 +496,7 @@ begin
 
   if ComboDevices.ItemIndex < 0 then
   begin
-    ShowMessage('No device ready: connect one (or start an emulator), then press Update');
+    ShowMessage('No device or emulator: connect a device (or create an AVD), then press Update');
     Exit;
   end;
 
